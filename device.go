@@ -15,8 +15,27 @@ import (
 // log for pagination. Compact per-account pins survive eviction of that log.
 type ownerLog struct {
 	state   ownerproof.State
-	permits map[string]string   // explicit grants in the original quorum protocol
-	archive map[string][]string // epoch prefix + digest(post ID || writer ID) -> eligible devices
+	permits map[string]string      // explicit grants in the original quorum protocol
+	archive map[string]*postPolicy // epoch prefix + digest(post ID || writer ID)
+}
+
+// Bot grants are narrower than device grants, including in closed epochs.
+type postPolicy struct {
+	paired, writers, bots []string
+}
+
+func policyFor(s ownerproof.State) postPolicy {
+	if !s.Independent || s.Locked {
+		return postPolicy{}
+	}
+	return postPolicy{paired: s.Paired, writers: s.Writers, bots: s.Bots}
+}
+
+func (p postPolicy) allows(e signedPost) bool {
+	if slices.Contains(p.bots, e.writer) {
+		return e.textOnly
+	}
+	return slices.Contains(p.paired, e.writer) && slices.Contains(p.writers, e.writer)
 }
 
 func (l *ownerLog) allows(e signedPost) bool {
@@ -24,12 +43,10 @@ func (l *ownerLog) allows(e signedPost) bool {
 		return writer == e.writer
 	}
 	prefix := e.nonce[:32]
-	if writers, ok := l.archive[prefix+hash([]byte(e.ID+e.writer))]; ok {
-		return slices.Contains(writers, e.writer)
+	if policy, ok := l.archive[prefix+hash([]byte(e.ID+e.writer))]; ok {
+		return policy.allows(e)
 	}
-	s := l.state
-	return s.Independent && !s.Locked && prefix == s.EventHead()[:32] &&
-		slices.Contains(s.Paired, e.writer) && slices.Contains(s.Writers, e.writer)
+	return prefix == l.state.EventHead()[:32] && policyFor(l.state).allows(e)
 }
 
 func (l *ownerLog) advance(b ownerproof.Block) error {
@@ -47,21 +64,14 @@ func (l *ownerLog) advance(b ownerproof.Block) error {
 	if s.Independent {
 		// Proofs seal the PREVIOUS signing policy. A checkpoint advances the
 		// decision chain but keeps the same event prefix until it is closed.
-		var writers []string
-		if !s.Locked {
-			for _, id := range s.Paired {
-				if slices.Contains(s.Writers, id) {
-					writers = append(writers, id)
-				}
-			}
-		}
+		policy := policyFor(s)
 		prefix := s.EventHead()[:32]
 		for _, v := range b.Action[3].([]any) { // shape and sort order checked by Check
 			index := prefix + v.(string)
 			if _, exists := l.archive[index]; exists && b.Action[0] == "checkpoint" {
 				return ErrPermission
 			}
-			l.archive[index] = writers
+			l.archive[index] = &policy
 		}
 	}
 	l.state = next
@@ -81,7 +91,7 @@ func (c *Client) deviceLog(ctx context.Context, initial ownerproof.State, histor
 		for _, id := range history {
 			log.permits[id] = account
 		}
-		log.archive = make(map[string][]string)
+		log.archive = make(map[string]*postPolicy)
 	}
 
 	// Bound an open-ended replay without cutting off accounts with long

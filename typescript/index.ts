@@ -70,7 +70,7 @@ async function verify(event: unknown) {
   const post: Post = {id: e.id, author, created, name, body};
   if (fields.length === 8) Object.assign(post, {repostOf: target, repostAuthor: owner});
   else Object.assign(post, {replyTo: target ?? undefined, mediaID: media});
-  return {post, writer, nonce};
+  return {post, writer, nonce, textOnly: fields.length <= 7};
 }
 
 export class Client {
@@ -132,14 +132,14 @@ export class Client {
     for (const event of events) {
       const verified = await verify(event).catch(() => null);
       if (!verified) continue;
-      const {post, writer, nonce} = verified;
+      const {post, writer, nonce, textOnly} = verified;
       if ((q.author && post.author !== q.author) || (q.replyTo && post.replyTo !== q.replyTo)) continue;
       let allowed = checked.get(post.author);
       if (!allowed) {
         allowed = await this.authority.permission(post.author);
         checked.set(post.author, allowed);
       }
-      if (await allowed(post.id, writer, nonce)) posts.push(post);
+      if (await allowed(post.id, writer, nonce, textOnly)) posts.push(post);
     }
     return {posts, next, head, delta, skipped: events.length - posts.length};
   }
@@ -147,10 +147,10 @@ export class Client {
   async get(postID: string): Promise<Post> {
     if (!id(postID)) throw Error("invalid post ID");
     const event = await this.request(this.base + "/" + postID);
-    const {post, writer, nonce} = await verify(event);
+    const {post, writer, nonce, textOnly} = await verify(event);
     if (post.id !== postID) throw Error("post ID mismatch");
     const allowed = await this.authority.permission(post.author);
-    if (!await allowed(postID, writer, nonce)) throw Error("post not authorized");
+    if (!await allowed(postID, writer, nonce, textOnly)) throw Error("post not authorized");
     return post;
   }
 
