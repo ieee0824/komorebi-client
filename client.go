@@ -1,4 +1,4 @@
-// Package client reads signed public posts and publishes from single-device accounts.
+// Package client reads signed public posts and publishes from single-device accounts or authorized bots.
 package client
 
 import (
@@ -226,13 +226,18 @@ func text(s string, max int, optional bool) bool {
 }
 func str(v any) string { s, _ := v.(string); return s }
 func (e envelope) verify() (Post, error) {
+	return e.verifyAs("")
+}
+
+// Only the local publishing path can supply a delegated author.
+func (e envelope) verifyAs(delegated string) (Post, error) {
 	var f []any
 	raw := []byte(e.Wire)
 	if len(raw) > 12000 || hash(raw) != e.ID || json.Unmarshal(raw, &f) != nil || len(f) < 6 || len(f) > 9 || encode(f) != e.Wire || f[0] != domain || !digest.MatchString(str(f[5])) {
 		return Post{}, invalid
 	}
 	key, err := b64.DecodeString(e.Key)
-	if err != nil || b64.EncodeToString(key) != e.Key || hash(key) != f[1] {
+	if err != nil || b64.EncodeToString(key) != e.Key || (delegated == "" && hash(key) != f[1] || delegated != "" && delegated != f[1]) {
 		return Post{}, invalid
 	}
 	if !signed(e.Key, e.Signature, raw) {
@@ -273,6 +278,19 @@ type Draft struct {
 
 // Publish signs locally. The caller supplies the last confirmed public visibility version.
 func (c *Client) Publish(ctx context.Context, key *mldsa.PrivateKey, d Draft) (Post, error) {
+	return c.publish(ctx, key, "", d)
+}
+
+// PublishBot checks the trusted authority before sending any text. The authority
+// also checks the signed policy head and visibility version at insertion time.
+func (c *Client) PublishBot(ctx context.Context, key *mldsa.PrivateKey, account string, d Draft) (Post, error) {
+	if !digest.MatchString(account) {
+		return Post{}, invalid
+	}
+	return c.publish(ctx, key, account, d)
+}
+
+func (c *Client) publish(ctx context.Context, key *mldsa.PrivateKey, delegated string, d Draft) (Post, error) {
 	if key == nil || !text(d.Name, 80, false) || !text(d.Body, 180, false) || d.VisibilityVersion < 0 || d.ReplyTo != "" && !digest.MatchString(d.ReplyTo) {
 		return Post{}, invalid
 	}
@@ -280,12 +298,28 @@ func (c *Client) Publish(ctx context.Context, key *mldsa.PrivateKey, d Draft) (P
 	if len(pub) != 1952 {
 		return Post{}, invalid
 	}
-	if _, err := c.permission(ctx, hash(pub), b64.EncodeToString(pub), &d.VisibilityVersion); err != nil {
-		return Post{}, err
-	}
+	author := hash(pub)
 	nonce := make([]byte, 32)
 	rand.Read(nonce)
-	fields := []any{domain, hash(pub), time.Now().UnixMilli(), d.Name, d.Body, hex.EncodeToString(nonce)}
+	if delegated != "" {
+		var v struct {
+			Account, Bot, Head string
+			Locked             *bool
+			Version            *int64
+		}
+		if err := c.authorityRequest(ctx, "/visibility/"+delegated+"?bot="+author, &v); err != nil {
+			return Post{}, err
+		}
+		if v.Account != delegated || v.Bot != author || !digest.MatchString(v.Head) || v.Locked == nil || *v.Locked || v.Version == nil || *v.Version < 0 {
+			return Post{}, ErrBotDenied
+		}
+		author = delegated
+		d.VisibilityVersion = *v.Version
+		hex.Decode(nonce[:16], []byte(v.Head[:32]))
+	} else if _, err := c.permission(ctx, hash(pub), b64.EncodeToString(pub), &d.VisibilityVersion); err != nil {
+		return Post{}, err
+	}
+	fields := []any{domain, author, time.Now().UnixMilli(), d.Name, d.Body, hex.EncodeToString(nonce)}
 	if d.ReplyTo != "" {
 		fields = append(fields, d.ReplyTo)
 	}
@@ -306,5 +340,15 @@ func (c *Client) Publish(ctx context.Context, key *mldsa.PrivateKey, d Draft) (P
 	if ack.ID != event.ID {
 		return Post{}, errors.New("relay acknowledgement mismatch")
 	}
-	return event.verify()
+	return event.verifyAs(delegated)
+}
+
+var ErrBotDenied = errors.New("bot not authorized or account not public")
+
+// BotID returns the public fingerprint to compare in the passkey settings.
+func BotID(key *mldsa.PublicKey) (string, error) {
+	if key == nil || len(key.Bytes()) != 1952 {
+		return "", invalid
+	}
+	return hash(key.Bytes()), nil
 }
