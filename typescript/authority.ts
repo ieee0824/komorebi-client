@@ -10,22 +10,24 @@ export function relayURL(origin: string) {
 }
 
 type Read = (path: string, signal?: AbortSignal) => Promise<unknown>;
-export type Permission = (post: string, writer: string, nonce: string) => Promise<boolean>;
+export type Permission = (post: string, writer: string, nonce: string, textOnly: boolean) => Promise<boolean>;
 interface Pin { genesis: string; height: number; head: string }
+type PostPolicy = Pick<OwnerState, "independent" | "locked" | "paired" | "writers" | "bots">;
 interface Log {
   state: OwnerState;
   permits: Map<string, string>;
-  archive: Map<string, string[]>;
+  archive: Map<string, PostPolicy>;
 }
 
-async function allows(log: Log, post: string, writer: string, nonce: string) {
+async function allows(log: Log, post: string, writer: string, nonce: string, textOnly: boolean) {
   if (log.permits.has(post)) return log.permits.get(post) === writer;
   const prefix = nonce.slice(0, 32);
   const archived = log.archive.get(prefix + await digest(utf8.encode(post + writer)));
-  if (archived) return archived.includes(writer);
-  const s = log.state;
-  return s.independent && !s.locked && (s.archiveHead ?? s.head).startsWith(prefix) &&
-    s.paired.includes(writer) && s.writers.includes(writer);
+  if (!archived && !(log.state.archiveHead ?? log.state.head).startsWith(prefix)) return false;
+  const policy = archived ?? log.state;
+  if (!policy.independent || policy.locked) return false;
+  if (policy.bots.includes(writer)) return textOnly;
+  return policy.paired.includes(writer) && policy.writers.includes(writer);
 }
 
 async function append(log: Log, block: unknown) {
@@ -37,10 +39,11 @@ async function append(log: Log, block: unknown) {
   }
   // Archive membership binds an exact post and signer to the previous policy.
   const prefix = (previous.archiveHead ?? previous.head).slice(0, 32);
-  const writers = previous.locked ? [] : previous.paired.filter(id => previous.writers.includes(id));
+  const {independent, locked, paired, writers, bots} = previous;
+  const policy = {independent, locked, paired, writers, bots};
   for (const proof of archive) {
     check(!checkpoint || !log.archive.has(prefix + proof));
-    log.archive.set(prefix + proof, writers);
+    log.archive.set(prefix + proof, policy);
   }
   log.state = state;
 }
@@ -102,10 +105,10 @@ export class Authority {
       if (!pinned) this.pins.set(account, {genesis: state.head, height: 0, head: state.head});
       check(publishing === undefined);
       let log: Promise<Log> | undefined;
-      return async (post, writer, nonce) => {
+      return async (post, writer, nonce, textOnly) => {
         if (writer === account) return history.has(post);
         log ??= this.deviceLog(state, history);
-        return allows(await log, post, writer, nonce);
+        return allows(await log, post, writer, nonce, textOnly);
       };
     }
     check(Array.isArray(owners.pending) && !owners.pending.length && owners.setup === undefined);

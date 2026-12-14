@@ -20,7 +20,7 @@ const vote = (k, wire) => ({ key: k.key, signature: k.sign(wire) });
 function relay(t, root, voters, fields, extra = {}) {
   const account = root.id;
   const wire = JSON.stringify(fields);
-  let head = hash(wire);
+  let head = hash(wire), locked = false, version = 0;
   const records = [{
     root: root.key, signature: root.sign(wire), voters: voters.map(v => v.key),
     receipts: voters.map(v => vote(v, wire)), ...extra,
@@ -35,8 +35,10 @@ function relay(t, root, voters, fields, extra = {}) {
       const record = records[u.searchParams.get("height")];
       return Response.json(record ? { record } : { pending: [] });
     }
-    if (path === "/relay/v1/visibility/" + account)
-      return Response.json({ head, locked: false, version: 0 });
+    if (path === "/relay/v1/visibility/" + account) {
+      assert.equal(u.search, "");
+      return Response.json({ head, locked, version });
+    }
     if (path === "/relay/v1/posts")
       return Response.json({ events, head: events[0].id, next: "", delta: false });
     const event = events.find(e => path === "/relay/v1/posts/" + e.id);
@@ -45,9 +47,9 @@ function relay(t, root, voters, fields, extra = {}) {
   });
   return {
     get head() { return head; },
-    post(writer, body, epoch = head) {
+    post(writer, body, epoch = head, suffix = []) {
       const nonce = epoch.slice(0, 32) + hash(body).slice(0, 32);
-      const wire = JSON.stringify(["komorebi/public-post/v2", account, 1, "Alice", body, nonce]);
+      const wire = JSON.stringify(["komorebi/public-post/v2", account, 1, "Alice", body, nonce, ...suffix]);
       const id = hash(wire);
       events.push({ id, wire, ...vote(writer, wire) });
       return id;
@@ -64,6 +66,10 @@ function relay(t, root, voters, fields, extra = {}) {
         receipts: votes(receivers, "receive"),
       };
       records.push(block);
+      if (action[0] === "visibility") {
+        locked = action[2];
+        version++;
+      }
       return block;
     },
   };
@@ -127,7 +133,7 @@ test("a checkpoint preserves the signing epoch until recovery rotates the keys",
   await assert.rejects(new Client(origin).get(current));
 });
 
-test("only authorized passkeys can add devices, and bot keys never count as devices", async t => {
+test("a second passkey can authorize both devices and text-only bots", async t => {
   const root = key(), admin = key(), second = key(), backup = key(), first = key(), extra = key(), bot = key();
   const binding = "B".repeat(48);
   const feed = relay(t, root, [admin], [
@@ -137,13 +143,62 @@ test("only authorized passkeys can add devices, and bot keys never count as devi
   const add = feed.decide(["add-key", admin.key, [second.key, binding, kem(2), kem(1)], []], [admin], [second]);
   feed.decide(["bot", second.key, [bot.id, true], []], [second]);
   feed.decide(["device", second.key, ["", extra.key], []], [second], [second]);
-  const post = feed.post(extra, "from new device");
-  const botPost = feed.post(bot, "not a device");
+  const post = feed.post(extra, "from new device", feed.head, [null, null, hash("photo")]);
+  const botPost = feed.post(bot, "announcement");
   const client = new Client(origin);
   const page = await client.list();
-  assert.deepEqual(page.posts.map(p => p.id), [post]);
-  assert.equal(page.skipped, 1);
-  await assert.rejects(client.get(botPost));
+  assert.deepEqual(page.posts.map(p => p.id), [post, botPost]);
+  assert.equal(page.skipped, 0);
+  assert.deepEqual(await client.get(botPost), page.posts[1]);
   add.receipts = [];
   await assert.rejects(new Client(origin).get(post));
+  await assert.rejects(new Client(origin).get(botPost));
 });
+
+for (const change of ["revocation", "lock"]) {
+  test("bot scope and exact archive proofs survive " + change, async t => {
+    const root = key(), admin = key(), backup = key(), device = key(), bot = key();
+    const binding = "B".repeat(48);
+    const feed = relay(t, root, [admin], [
+      "komorebi/passkey/v1", root.id, [admin.id], [device.id], null, false, backup.key, binding,
+    ], { independent: true, writers: [device.key], recovery: backup.key, binding });
+    const proof = id => hash(id + bot.id);
+    const before = feed.post(bot, "before approval");
+    feed.decide(["bot", admin.key, [bot.id, true], [proof(before)]], [admin]);
+    const epoch = feed.head;
+    const text = feed.post(bot, "announcement");
+    const reply = feed.post(bot, "reply", epoch, [text]);
+    const repost = feed.post(bot, "repost", epoch, [text, root.id]);
+    const photo = feed.post(bot, "image reply", epoch, [text, null, hash("image")]);
+    const unknown = feed.post(key(), "unapproved");
+    const omitted = feed.post(bot, "not in archive");
+    const client = new Client(origin);
+    const check = async (expected, denied) => {
+      const page = await client.list({ author: root.id });
+      assert.deepEqual(page.posts.map(p => p.id), expected);
+      assert.equal(page.skipped, denied.length);
+      assert.equal(page.posts[1].replyTo, text);
+      for (const post of page.posts) {
+        assert.equal(post.author, root.id);
+        assert.deepEqual(await client.get(post.id), post);
+      }
+      for (const id of denied) await assert.rejects(client.get(id));
+    };
+    const denied = [before, repost, photo, unknown];
+    await check([text, reply, omitted], denied);
+
+    // Even exact proofs cannot extend a bot's scope to images or reposts.
+    const archive = [text, reply, repost, photo].map(proof).sort();
+    const action = change === "lock" ? ["visibility", admin.key, true] : ["bot", admin.key, [bot.id, false]];
+    feed.decide([...action, archive], [admin]);
+    const fresh = feed.post(bot, "unauthorized current post");
+    const replay = feed.post(bot, "reused approval", epoch);
+    denied.push(omitted, fresh, replay);
+    await check([text, reply], denied);
+    if (change === "lock") {
+      feed.decide(["visibility", admin.key, false, [proof(fresh)]], [admin]);
+      const resumed = feed.post(bot, "after unlocking");
+      await check([text, reply, resumed], denied);
+    }
+  });
+}

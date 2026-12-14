@@ -251,6 +251,7 @@ func str(v any) string { s, _ := v.(string); return s }
 type signedPost struct {
 	Post
 	writer, nonce string
+	textOnly      bool
 }
 
 func (e envelope) verifySignature() (signedPost, error) {
@@ -288,7 +289,7 @@ func (e envelope) verifySignature() (signedPost, error) {
 			}
 		}
 	}
-	return signedPost{Post: p, writer: writer, nonce: str(f[5])}, nil
+	return signedPost{Post: p, writer: writer, nonce: str(f[5]), textOnly: len(f) <= 7}, nil
 }
 
 type Draft struct {
