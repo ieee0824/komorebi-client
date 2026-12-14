@@ -1,0 +1,21 @@
+{
+  "name": "@komorebi/client",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prepack": "npm run build",
+    "test": "npm run build && node --test test.mjs"
+  },
+  "dependencies": {
+    "@noble/post-quantum": "^0.8.0"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3"
+  }
+}

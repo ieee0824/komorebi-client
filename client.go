@@ -1,0 +1,310 @@
+// Package client reads signed public posts and publishes from single-device accounts.
+package client
+
+import (
+	"bytes"
+	"context"
+	"crypto/mldsa"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+	"unicode/utf8"
+)
+
+const domain = "komorebi/public-post/v2"
+
+var invalid = errors.New("invalid public post")
+var digest = regexp.MustCompile("^[0-9a-f]{64}$")
+var b64 = base64.StdEncoding
+
+func hash(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
+
+type Client struct {
+	base, authority string
+	mu              sync.Mutex
+	pins            map[string]pin
+	http            *http.Client
+}
+
+func New(origin string) (*Client, error) {
+	return NewWithAuthority(origin, origin)
+}
+
+func relayURL(origin string) (string, error) {
+	u, err := url.Parse(origin)
+	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Path != "" && u.Path != "/" || u.Scheme != "https" && u.Scheme != "http" {
+		return "", errors.New("expected HTTP(S) origin")
+	}
+	ip, _ := netip.ParseAddr(u.Hostname())
+	if u.Scheme == "http" && !strings.EqualFold(u.Hostname(), "localhost") && !ip.IsLoopback() {
+		return "", errors.New("HTTPS required outside loopback")
+	}
+	return u.Scheme + "://" + u.Host + "/relay/v1", nil
+}
+
+// NewWithAuthority reads from origin but verifies permissions and publishes only at the trusted authority.
+func NewWithAuthority(origin, authority string) (*Client, error) {
+	base, err := relayURL(origin)
+	if err != nil {
+		return nil, err
+	}
+	trusted, err := relayURL(authority)
+	if err != nil {
+		return nil, err
+	}
+	return &Client{base: base + "/posts", authority: trusted, pins: make(map[string]pin), http: &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
+}
+
+type HTTPError struct{ Status int }
+
+func (e *HTTPError) Error() string { return fmt.Sprintf("relay HTTP %d", e.Status) }
+func (c *Client) request(ctx context.Context, endpoint string, payload, out any) error {
+	method := "GET"
+	var body io.Reader
+	if payload != nil {
+		data, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(data)
+		method = "POST"
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
+	if err != nil {
+		return err
+	}
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	req.Header.Set("Cache-Control", "no-store")
+	res, err := c.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode/100 != 2 {
+		return &HTTPError{res.StatusCode}
+	}
+	data, err := io.ReadAll(io.LimitReader(res.Body, 1<<20+1))
+	if err != nil {
+		return err
+	}
+	if len(data) > 1<<20 {
+		return errors.New("relay response too large")
+	}
+	return json.Unmarshal(data, out)
+}
+
+func (c *Client) authorityRequest(ctx context.Context, path string, out any) error {
+	return c.request(ctx, c.authority+path, nil, out)
+}
+
+type Query struct{ Author, ReplyTo, Search, Before, Since string }
+type Page struct {
+	Posts      []Post
+	Next, Head string
+	Delta      bool
+	Skipped    int
+}
+type Post struct {
+	ID, Author, Name, Body, ReplyTo, RepostOf, RepostAuthor, MediaID string
+	Created                                                          int64
+}
+type envelope struct {
+	ID        string `json:"id"`
+	Key       string `json:"key"`
+	Wire      string `json:"wire"`
+	Signature string `json:"signature"`
+}
+
+func (c *Client) List(ctx context.Context, q Query) (Page, error) {
+	if q.Before != "" && q.Since != "" {
+		return Page{}, errors.New("before and since are exclusive")
+	}
+	params := url.Values{}
+	for k, v := range map[string]string{"author": q.Author, "replyTo": q.ReplyTo, "search": q.Search, "before": q.Before, "since": q.Since} {
+		if v != "" {
+			params.Set(k, v)
+		}
+	}
+	var r struct {
+		Events     []envelope
+		Next, Head string
+		Delta      bool
+	}
+	if err := c.request(ctx, c.base+"?"+params.Encode(), nil, &r); err != nil {
+		return Page{}, err
+	}
+	if r.Events == nil || len(r.Events) > 20 || r.Head != "empty" && !digest.MatchString(r.Head) {
+		return Page{}, errors.New("invalid relay page")
+	}
+	page := Page{Next: r.Next, Head: r.Head, Delta: r.Delta}
+	checked := make(map[string]permission)
+	for _, e := range r.Events {
+		p, err := e.verify()
+		if err != nil || q.Author != "" && p.Author != q.Author || q.ReplyTo != "" && p.ReplyTo != q.ReplyTo {
+			page.Skipped++
+			continue
+		}
+		perm, ok := checked[p.Author]
+		if !ok {
+			perm, err = c.permission(ctx, p.Author, e.Key, nil)
+			if err != nil {
+				return Page{}, err
+			}
+			checked[p.Author] = perm
+		}
+		if !perm.allows(p.ID) {
+			page.Skipped++
+			continue
+		}
+		page.Posts = append(page.Posts, p)
+	}
+	return page, nil
+}
+
+func (c *Client) Get(ctx context.Context, id string) (Post, error) {
+	if !digest.MatchString(id) {
+		return Post{}, invalid
+	}
+	var e envelope
+	if err := c.request(ctx, c.base+"/"+id, nil, &e); err != nil {
+		return Post{}, err
+	}
+	if e.ID != id {
+		return Post{}, invalid
+	}
+	p, err := e.verify()
+	if err != nil {
+		return Post{}, err
+	}
+	perm, err := c.permission(ctx, p.Author, e.Key, nil)
+	if err != nil {
+		return Post{}, err
+	}
+	if !perm.allows(id) {
+		return Post{}, ErrPermission
+	}
+	return p, nil
+}
+
+// Preserve escaped backslashes when matching JSON.stringify's literal line separators.
+var escapes = regexp.MustCompile(`\\\\|\\u202[89]`)
+
+func encode(fields []any) string {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if enc.Encode(fields) != nil {
+		return ""
+	}
+	return escapes.ReplaceAllStringFunc(strings.TrimSuffix(buf.String(), "\n"), func(s string) string {
+		switch s {
+		case `\u2028`:
+			return "\u2028"
+		case `\u2029`:
+			return "\u2029"
+		}
+		return s
+	})
+}
+func text(s string, max int, optional bool) bool {
+	return utf8.ValidString(s) && utf8.RuneCountInString(s) <= max && (optional || strings.TrimFunc(s, func(r rune) bool { return r == '\ufeff' || r != '\u0085' && unicode.IsSpace(r) }) != "")
+}
+func str(v any) string { s, _ := v.(string); return s }
+func (e envelope) verify() (Post, error) {
+	var f []any
+	raw := []byte(e.Wire)
+	if len(raw) > 12000 || hash(raw) != e.ID || json.Unmarshal(raw, &f) != nil || len(f) < 6 || len(f) > 9 || encode(f) != e.Wire || f[0] != domain || !digest.MatchString(str(f[5])) {
+		return Post{}, invalid
+	}
+	key, err := b64.DecodeString(e.Key)
+	if err != nil || b64.EncodeToString(key) != e.Key || hash(key) != f[1] {
+		return Post{}, invalid
+	}
+	if !signed(e.Key, e.Signature, raw) {
+		return Post{}, invalid
+	}
+	t, _ := f[2].(float64)
+	p := Post{ID: e.ID, Author: str(f[1]), Name: str(f[3]), Body: str(f[4]), Created: int64(t)}
+	if t <= 0 || t != float64(p.Created) || p.Created > time.Now().UnixMilli()+60000 || !text(p.Name, 80, false) || f[4] != p.Body || !text(p.Body, 180, len(f) >= 8) {
+		return Post{}, invalid
+	}
+	if len(f) > 6 {
+		if len(f) != 9 || f[6] != nil {
+			if !digest.MatchString(str(f[6])) {
+				return Post{}, invalid
+			}
+			p.ReplyTo = str(f[6])
+		}
+		if len(f) == 8 {
+			p.RepostOf, p.RepostAuthor, p.ReplyTo = p.ReplyTo, str(f[7]), ""
+			if !digest.MatchString(p.RepostAuthor) {
+				return Post{}, invalid
+			}
+		}
+		if len(f) == 9 {
+			p.MediaID = str(f[8])
+			if f[7] != nil || !digest.MatchString(p.MediaID) {
+				return Post{}, invalid
+			}
+		}
+	}
+	return p, nil
+}
+
+type Draft struct {
+	Name, Body, ReplyTo string
+	VisibilityVersion   int64
+}
+
+// Publish signs locally. The caller supplies the last confirmed public visibility version.
+func (c *Client) Publish(ctx context.Context, key *mldsa.PrivateKey, d Draft) (Post, error) {
+	if key == nil || !text(d.Name, 80, false) || !text(d.Body, 180, false) || d.VisibilityVersion < 0 || d.ReplyTo != "" && !digest.MatchString(d.ReplyTo) {
+		return Post{}, invalid
+	}
+	pub := key.PublicKey().Bytes()
+	if len(pub) != 1952 {
+		return Post{}, invalid
+	}
+	if _, err := c.permission(ctx, hash(pub), b64.EncodeToString(pub), &d.VisibilityVersion); err != nil {
+		return Post{}, err
+	}
+	nonce := make([]byte, 32)
+	rand.Read(nonce)
+	fields := []any{domain, hash(pub), time.Now().UnixMilli(), d.Name, d.Body, hex.EncodeToString(nonce)}
+	if d.ReplyTo != "" {
+		fields = append(fields, d.ReplyTo)
+	}
+	raw := []byte(encode(fields))
+	sig, err := key.Sign(rand.Reader, raw, nil)
+	if err != nil {
+		return Post{}, err
+	}
+	event := envelope{hash(raw), b64.EncodeToString(pub), string(raw), b64.EncodeToString(sig)}
+	var ack struct{ ID string }
+	err = c.request(ctx, c.authority+"/posts", struct {
+		envelope
+		Version int64 `json:"visibilityVersion"`
+	}{event, d.VisibilityVersion}, &ack)
+	if err != nil {
+		return Post{}, err
+	}
+	if ack.ID != event.ID {
+		return Post{}, errors.New("relay acknowledgement mismatch")
+	}
+	return event.verify()
+}
