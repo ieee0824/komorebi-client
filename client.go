@@ -22,6 +22,8 @@ import (
 	"time"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/ieee0824/komorebi-client/internal/ownerproof"
 )
 
 const domain = "komorebi/public-post/v2"
@@ -36,6 +38,8 @@ type Client struct {
 	base, authority string
 	mu              sync.Mutex
 	pins            map[string]pin
+	handles         map[string]string
+	lastLog         *ownerLog
 	http            *http.Client
 }
 
@@ -112,6 +116,7 @@ func (c *Client) authorityRequest(ctx context.Context, path string, out any) err
 	return c.request(ctx, c.authority+path, nil, out)
 }
 
+// Query.Author accepts an account ID or an exact @handle.
 type Query struct{ Author, ReplyTo, Search, Before, Since string }
 type Page struct {
 	Posts      []Post
@@ -134,6 +139,13 @@ func (c *Client) List(ctx context.Context, q Query) (Page, error) {
 	if q.Before != "" && q.Since != "" {
 		return Page{}, errors.New("before and since are exclusive")
 	}
+	if strings.HasPrefix(q.Author, "@") {
+		account, err := c.ResolveHandle(ctx, q.Author)
+		if err != nil {
+			return Page{}, err
+		}
+		q.Author = account
+	}
 	params := url.Values{}
 	for k, v := range map[string]string{"author": q.Author, "replyTo": q.ReplyTo, "search": q.Search, "before": q.Before, "since": q.Since} {
 		if v != "" {
@@ -152,26 +164,30 @@ func (c *Client) List(ctx context.Context, q Query) (Page, error) {
 		return Page{}, errors.New("invalid relay page")
 	}
 	page := Page{Next: r.Next, Head: r.Head, Delta: r.Delta}
-	checked := make(map[string]permission)
+	checked := make(map[string]*permission)
 	for _, e := range r.Events {
-		p, err := e.verify()
+		p, err := e.verifySignature()
 		if err != nil || q.Author != "" && p.Author != q.Author || q.ReplyTo != "" && p.ReplyTo != q.ReplyTo {
 			page.Skipped++
 			continue
 		}
 		perm, ok := checked[p.Author]
 		if !ok {
-			perm, err = c.permission(ctx, p.Author, e.Key, nil)
+			perm, err = c.permission(ctx, p.Author, nil)
 			if err != nil {
 				return Page{}, err
 			}
 			checked[p.Author] = perm
 		}
-		if !perm.allows(p.ID) {
+		allowed, err := perm.allows(ctx, c, p)
+		if err != nil {
+			return Page{}, err
+		}
+		if !allowed {
 			page.Skipped++
 			continue
 		}
-		page.Posts = append(page.Posts, p)
+		page.Posts = append(page.Posts, p.Post)
 	}
 	return page, nil
 }
@@ -187,18 +203,22 @@ func (c *Client) Get(ctx context.Context, id string) (Post, error) {
 	if e.ID != id {
 		return Post{}, invalid
 	}
-	p, err := e.verify()
+	p, err := e.verifySignature()
 	if err != nil {
 		return Post{}, err
 	}
-	perm, err := c.permission(ctx, p.Author, e.Key, nil)
+	perm, err := c.permission(ctx, p.Author, nil)
 	if err != nil {
 		return Post{}, err
 	}
-	if !perm.allows(id) {
+	allowed, err := perm.allows(ctx, c, p)
+	if err != nil {
+		return Post{}, err
+	}
+	if !allowed {
 		return Post{}, ErrPermission
 	}
-	return p, nil
+	return p.Post, nil
 }
 
 // Preserve escaped backslashes when matching JSON.stringify's literal line separators.
@@ -225,50 +245,50 @@ func text(s string, max int, optional bool) bool {
 	return utf8.ValidString(s) && utf8.RuneCountInString(s) <= max && (optional || strings.TrimFunc(s, func(r rune) bool { return r == '\ufeff' || r != '\u0085' && unicode.IsSpace(r) }) != "")
 }
 func str(v any) string { s, _ := v.(string); return s }
-func (e envelope) verify() (Post, error) {
-	return e.verifyAs("")
+
+// A valid signature authenticates the writer only. List and Get must
+// separately check that writer's authority for this post and signing epoch.
+type signedPost struct {
+	Post
+	writer, nonce string
 }
 
-// Only the local publishing path can supply a delegated author.
-func (e envelope) verifyAs(delegated string) (Post, error) {
+func (e envelope) verifySignature() (signedPost, error) {
 	var f []any
 	raw := []byte(e.Wire)
 	if len(raw) > 12000 || hash(raw) != e.ID || json.Unmarshal(raw, &f) != nil || len(f) < 6 || len(f) > 9 || encode(f) != e.Wire || f[0] != domain || !digest.MatchString(str(f[5])) {
-		return Post{}, invalid
+		return signedPost{}, invalid
 	}
-	key, err := b64.DecodeString(e.Key)
-	if err != nil || b64.EncodeToString(key) != e.Key || (delegated == "" && hash(key) != f[1] || delegated != "" && delegated != f[1]) {
-		return Post{}, invalid
-	}
-	if !signed(e.Key, e.Signature, raw) {
-		return Post{}, invalid
+	writer := ownerproof.KeyID(e.Key)
+	if writer == "" || !digest.MatchString(str(f[1])) || !signed(e.Key, e.Signature, raw) {
+		return signedPost{}, invalid
 	}
 	t, _ := f[2].(float64)
 	p := Post{ID: e.ID, Author: str(f[1]), Name: str(f[3]), Body: str(f[4]), Created: int64(t)}
 	if t <= 0 || t != float64(p.Created) || p.Created > time.Now().UnixMilli()+60000 || !text(p.Name, 80, false) || f[4] != p.Body || !text(p.Body, 180, len(f) >= 8) {
-		return Post{}, invalid
+		return signedPost{}, invalid
 	}
 	if len(f) > 6 {
 		if len(f) != 9 || f[6] != nil {
 			if !digest.MatchString(str(f[6])) {
-				return Post{}, invalid
+				return signedPost{}, invalid
 			}
 			p.ReplyTo = str(f[6])
 		}
 		if len(f) == 8 {
 			p.RepostOf, p.RepostAuthor, p.ReplyTo = p.ReplyTo, str(f[7]), ""
 			if !digest.MatchString(p.RepostAuthor) {
-				return Post{}, invalid
+				return signedPost{}, invalid
 			}
 		}
 		if len(f) == 9 {
 			p.MediaID = str(f[8])
 			if f[7] != nil || !digest.MatchString(p.MediaID) {
-				return Post{}, invalid
+				return signedPost{}, invalid
 			}
 		}
 	}
-	return p, nil
+	return signedPost{Post: p, writer: writer, nonce: str(f[5])}, nil
 }
 
 type Draft struct {
@@ -316,7 +336,7 @@ func (c *Client) publish(ctx context.Context, key *mldsa.PrivateKey, delegated s
 		author = delegated
 		d.VisibilityVersion = *v.Version
 		hex.Decode(nonce[:16], []byte(v.Head[:32]))
-	} else if _, err := c.permission(ctx, hash(pub), b64.EncodeToString(pub), &d.VisibilityVersion); err != nil {
+	} else if _, err := c.permission(ctx, hash(pub), &d.VisibilityVersion); err != nil {
 		return Post{}, err
 	}
 	fields := []any{domain, author, time.Now().UnixMilli(), d.Name, d.Body, hex.EncodeToString(nonce)}
@@ -340,7 +360,11 @@ func (c *Client) publish(ctx context.Context, key *mldsa.PrivateKey, delegated s
 	if ack.ID != event.ID {
 		return Post{}, errors.New("relay acknowledgement mismatch")
 	}
-	return event.verifyAs(delegated)
+	p, err := event.verifySignature()
+	if err != nil || p.Author != author || p.writer != hash(pub) {
+		return Post{}, invalid
+	}
+	return p.Post, nil
 }
 
 var ErrBotDenied = errors.New("bot not authorized or account not public")
