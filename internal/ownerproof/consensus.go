@@ -14,16 +14,17 @@ type Vote struct {
 	Signature string `json:"signature"`
 }
 type Genesis struct {
-	Recovery    string   `json:"recovery,omitempty"`
-	Binding     string   `json:"binding,omitempty"`
-	Locked      bool     `json:"locked,omitempty"`
-	Independent bool     `json:"independent,omitempty"`
-	Writers     []string `json:"writers,omitempty"`
-	Root        string   `json:"root"`
-	History     []string `json:"history,omitempty"`
-	Voters      []string `json:"voters"`
-	Signature   string   `json:"signature"`
-	Receipts    []Vote   `json:"receipts"`
+	Recovery     string     `json:"recovery,omitempty"`
+	Binding      string     `json:"binding,omitempty"`
+	Locked       bool       `json:"locked,omitempty"`
+	Independent  bool       `json:"independent,omitempty"`
+	Writers      []string   `json:"writers,omitempty"`
+	Root         string     `json:"root"`
+	History      []string   `json:"history,omitempty"`
+	HistoryPages [][]string `json:"historyPages,omitempty"`
+	Voters       []string   `json:"voters"`
+	Signature    string     `json:"signature"`
+	Receipts     []Vote     `json:"receipts"`
 }
 type Block struct {
 	Action   []any  `json:"action"`
@@ -74,6 +75,9 @@ func validOwnerVotes(keys []string, msg []byte, votes []Vote) bool {
 // Readers must require one receipt from each voter before trusting this state.
 func (g Genesis) Initial(account string) (State, bool) {
 	count := len(g.Voters)
+	if g.HistoryPages != nil && (!g.Independent || count != 1 || g.History != nil || !validHistoryIndex(g.HistoryPages)) {
+		return State{}, false
+	}
 	if (g.Locked && !g.Independent) || (count != 4 && !(g.Independent && (count == 1 || count == 2 || count == 3))) || (g.Independent && len(g.Writers) != count) || (len(g.Receipts) != count && (len(g.Receipts) == 0 || len(g.Writers) != count)) || KeyID(g.Root) != account {
 		return State{}, false
 	}
@@ -117,6 +121,9 @@ func (g Genesis) Initial(account string) (State, bool) {
 			}
 		}
 		fields := []any{domain, account, ids, writers, g.History}
+		if g.HistoryPages != nil {
+			fields[0], fields[4] = "komorebi/passkey/v2", g.HistoryPages
+		}
 		if g.Independent {
 			fields = append(fields, g.Locked)
 		}

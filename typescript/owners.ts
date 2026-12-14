@@ -25,6 +25,18 @@ const ordered = (v: unknown): v is string[] => Array.isArray(v) && v.length <= 1
   v.every((id, i) => fingerprint(id) && (!i || id > v[i - 1]));
 const isAdmin = (s: OwnerState, key: string) => s.admins.some(a => a.key === key);
 
+type HistoryPages = [lastID: string, hash: string][];
+const validPages = (v: unknown): v is HistoryPages => Array.isArray(v) && v.length >= 2 && v.length <= 720 &&
+  v.every((pair, i) => Array.isArray(pair) && pair.length === 2 && fingerprint(pair[0]) &&
+    fingerprint(pair[1]) && (!i || pair[0] > v[i - 1][0]));
+
+export async function verifiedHistoryPage(pages: HistoryPages, index: number, ids: unknown) {
+  const [last, hash] = pages[index];
+  check(ordered(ids) && ids.length && (index === pages.length - 1 || ids.length === 1024) &&
+    (!index || ids[0] > pages[index - 1][0]) && ids.at(-1) === last && await digest(encode(ids)) === hash);
+  return new Set(ids);
+}
+
 function quorum(keys: string[], data: Uint8Array, votes: unknown, need = Math.min(3, keys.length)) {
   check(Array.isArray(votes) && votes.length >= need && votes.length <= keys.length);
   const remaining = new Set(keys);
@@ -39,12 +51,13 @@ function quorum(keys: string[], data: Uint8Array, votes: unknown, need = Math.mi
 // Neither the root nor the account ID can be inferred from a device signature.
 export async function initialState(account: string, genesis: unknown) {
   record(genesis);
-  const {root, voters, writers, independent = false, locked = false, history, recovery} = genesis;
+  const {root, voters, writers, independent = false, locked = false, history, historyPages, recovery} = genesis;
   check(await signingID(root) === account && Array.isArray(voters));
   const n = voters.length;
   check(n >= 1 && n <= 4 && typeof independent === "boolean" && typeof locked === "boolean");
   check(independent ? writers !== undefined : n === 4 && !locked);
   check(history === undefined || (ordered(history) && history.length > 0));
+  check(historyPages === undefined || (n === 1 && independent && history === undefined && validPages(historyPages)));
   const seen = new Set([root]);
   const uniqueID = (key: unknown) => {
     check(!seen.has(key));
@@ -59,13 +72,13 @@ export async function initialState(account: string, genesis: unknown) {
   if (writers !== undefined) {
     check(Array.isArray(writers) && writers.length === n);
     paired = await Promise.all(writers.map(uniqueID));
-    fields = [independent ? "komorebi/owners/v4" : "komorebi/owners/v3", account, ids, paired, history ?? null];
+    fields = [independent ? "komorebi/owners/v4" : "komorebi/owners/v3", account, ids, paired, historyPages ?? history ?? null];
     if (independent) fields.push(locked);
   }
   if (n === 1) {
     check(typeof recovery === "string" && binding(genesis.binding));
     await uniqueID(recovery);
-    fields[0] = "komorebi/passkey/v1";
+    fields[0] = historyPages ? "komorebi/passkey/v2" : "komorebi/passkey/v1";
     fields.push(recovery, genesis.binding);
   } else check(recovery === undefined && genesis.binding === undefined);
   const data = encode(fields);
@@ -76,7 +89,7 @@ export async function initialState(account: string, genesis: unknown) {
     voters, admins: n === 1 ? [{key: voters[0]}] : [], recovery, paired, writers: paired.slice(),
     revoked: new Set(), bots: []
   };
-  return {state, history: new Set(history ?? [])};
+  return {state, history: new Set(history ?? []), historyPages};
 }
 
 async function freshKey(s: OwnerState, key: unknown) {

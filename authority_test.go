@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -171,5 +172,85 @@ func TestRetiredRootHistory(t *testing.T) {
 	owners.Store(`{"pending":[]}`)
 	if _, err = c.Get(ctx, second.ID); !errors.Is(err, ErrPermission) {
 		t.Fatal(err)
+	}
+}
+
+func TestPagedRootHistory(t *testing.T) {
+	root, admin, device, recovery := testKey(t), testKey(t), testKey(t), testKey(t)
+	id := func(k *mldsa.PrivateKey) string { return hash(k.PublicKey().Bytes()) }
+	account := id(root)
+	post := func(k *mldsa.PrivateKey, nonce, body string) envelope {
+		wire := encode([]any{domain, account, 1, "Alice", body, nonce})
+		return envelope{ID: hash([]byte(wire)), Key: public(k), Wire: wire, Signature: sign(t, k, wire)}
+	}
+	roots := []envelope{post(root, account, "a"), post(root, account, "b"), post(root, account, "c"), post(root, account, "d")}
+	slices.SortFunc(roots, func(a, b envelope) int { return strings.Compare(a.ID, b.ID) })
+	first, omitted, last, outside := roots[0], roots[1], roots[2], roots[3]
+	page := make([]string, 1023, 1024)
+	for i := range page {
+		page[i] = fmt.Sprintf("%064x", i)
+	}
+	page = append(page, first.ID)
+	pageHash := func(ids []string) string {
+		data, _ := json.Marshal(ids)
+		return hash(data)
+	}
+	pages := [][]string{{first.ID, pageHash(page)}, {last.ID, pageHash([]string{last.ID})}}
+	binding := strings.Repeat("A", 48)
+	wire := encode([]any{"komorebi/passkey/v2", account, []string{id(admin)}, []string{id(device)}, pages, false, public(recovery), binding})
+	genesis := map[string]any{
+		"root": public(root), "signature": sign(t, root, wire), "historyPages": pages, "independent": true,
+		"voters": []string{public(admin)}, "writers": []string{public(device)}, "binding": binding, "recovery": public(recovery),
+		"receipts": []map[string]string{{"key": public(admin), "signature": sign(t, admin, wire)}},
+	}
+	head := hash([]byte(wire))
+	current := post(device, head, "after migration")
+	feed := deviceFeed{account: account, head: head, records: []map[string]any{genesis}, events: []envelope{first, omitted, current, last, outside}}
+	var reads [2]atomic.Int32
+	var tamper atomic.Bool
+	authority := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/relay/v1/owners/"+account && r.URL.Query().Get("height") == "0" {
+			switch r.URL.Query().Get("historyPage") {
+			case "0":
+				reads[0].Add(1)
+				json.NewEncoder(w).Encode(page)
+				return
+			case "1":
+				reads[1].Add(1)
+				ids := []string{last.ID}
+				if tamper.Load() {
+					ids = []string{omitted.ID, last.ID}
+				}
+				json.NewEncoder(w).Encode(ids)
+				return
+			}
+		}
+		feed.ServeHTTP(w, r)
+	}))
+	defer authority.Close()
+	mirror := httptest.NewServer(&feed)
+	defer mirror.Close()
+	c, err := NewWithAuthority(mirror.URL, authority.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	if _, err = c.Get(ctx, current.ID); err != nil || reads[0].Load()+reads[1].Load() != 0 {
+		t.Fatal("device reader fetched retired root history", err)
+	}
+	result, err := c.List(ctx, Query{Author: account})
+	if err != nil || len(result.Posts) != 3 || result.Skipped != 2 || result.Posts[0].ID != first.ID ||
+		result.Posts[1].ID != current.ID || result.Posts[2].ID != last.ID || reads[0].Load() != 1 || reads[1].Load() != 1 {
+		t.Fatal("expected exact membership and one request per candidate page", result, err)
+	}
+	if _, err = c.Get(ctx, outside.ID); !errors.Is(err, ErrPermission) || reads[0].Load()+reads[1].Load() != 2 {
+		t.Fatal("out-of-range root event", err)
+	}
+	tamper.Store(true)
+	if _, err = c.Get(ctx, last.ID); !errors.Is(err, ErrPermission) || reads[0].Load() != 1 || reads[1].Load() != 2 {
+		t.Fatal("trusted a modified page or reused proofs across calls", err)
+	}
+	if _, err = c.List(ctx, Query{}); !errors.Is(err, ErrPermission) {
+		t.Fatal("advanced a feed with an invalid proof", err)
 	}
 }

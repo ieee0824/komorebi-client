@@ -1,11 +1,12 @@
 import { Authority, relayURL, type Permission } from "./authority.js";
 import { Handles } from "./handle.js";
+import { maxPostWireBytes, validPostBody, validStoredPostBody } from "./post-text.js";
 import { b64, digest as hash, fingerprint as id, hex, signed, signingID, utf8 } from "./proof.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 
 const domain = "komorebi/public-post/v2";
-const text = (x: unknown, max: number, optional = false): x is string =>
-  typeof x === "string" && (optional || !!x.trim()) && [...x].length <= max && !/[\ud800-\udfff]/u.test(x);
+const validName = (x: unknown): x is string =>
+  typeof x === "string" && !!x.trim() && [...x].length <= 80 && !/[\ud800-\udfff]/u.test(x);
 
 export interface Query {
   /** Account ID or exact local @handle. */
@@ -51,17 +52,18 @@ export function generateSeed(): Uint8Array {
 async function verify(event: unknown) {
   if (!event || typeof event !== "object") throw Error("invalid event");
   const e = event as Record<string, unknown>;
-  if (!id(e.id) || typeof e.wire !== "string" || e.wire.length > 12000 ||
+  if (!id(e.id) || typeof e.wire !== "string" || e.wire.length > maxPostWireBytes ||
       typeof e.key !== "string" || e.key.length !== 2604 ||
       typeof e.signature !== "string" || e.signature.length !== 4412) throw Error("invalid envelope");
   const raw = utf8.encode(e.wire);
   const fields: unknown = JSON.parse(e.wire);
   if (!Array.isArray(fields) || fields.length < 6 || fields.length > 9 ||
-      raw.length > 12000 || JSON.stringify(fields) !== e.wire || await hash(raw) !== e.id)
+      raw.length > maxPostWireBytes || JSON.stringify(fields) !== e.wire || await hash(raw) !== e.id)
     throw Error("invalid wire");
   const [type, author, created, name, body, nonce, target, owner, media] = fields;
   if (type !== domain || !id(author) || !id(nonce) || !Number.isSafeInteger(created) ||
-      created <= 0 || created > Date.now()+60000 || !text(name, 80) || !text(body, 180, fields.length >= 8) ||
+      created <= 0 || created > Date.now()+60000 || !validName(name) ||
+      !validStoredPostBody(body) || (fields.length < 8 && !body.trim()) ||
       (fields.length > 6 && !id(target) && !(fields.length === 9 && target === null)) ||
       (fields.length === 8 && !id(owner)) || (fields.length === 9 && (owner !== null || !id(media))))
     throw Error("invalid post");
@@ -156,7 +158,7 @@ export class Client {
 
   async publish(seed: Uint8Array, draft: Draft): Promise<Post> {
     const {name, body, replyTo, visibilityVersion} = draft;
-    if (seed.length !== 32 || !text(name,80) || !text(body,180) || (replyTo && !id(replyTo)) ||
+    if (seed.length !== 32 || !validName(name) || !validPostBody(body) || !body.trim() || (replyTo && !id(replyTo)) ||
         !Number.isSafeInteger(visibilityVersion) || visibilityVersion < 0) throw Error("invalid draft or seed");
     const {publicKey, secretKey} = ml_dsa65.keygen(seed);
     const account = await hash(publicKey);

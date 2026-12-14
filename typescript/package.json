@@ -8,7 +8,7 @@
     "dist"
   ],
   "scripts": {
-    "build": "tsc",
+    "build": "tsc && node -e \"require('node:fs').copyFileSync('post-text.js','dist/post-text.js')\"",
     "prepack": "npm run build",
     "test": "npm run build && node --test test.mjs device.test.mjs handle.test.mjs quorum.test.mjs"
   },
