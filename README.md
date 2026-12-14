@@ -54,7 +54,7 @@ npm install ./komorebi-client/typescript/komorebi-client-0.1.0.tgz
 import { Client } from "@komorebi/client";
 
 const c = new Client("https://komorebi.ast.moe");
-const page = await c.list();
+const page = await c.list({ author: "@ast" });
 for (const post of page.posts) {
   console.log(JSON.stringify([post.name, post.body]));
 }
@@ -92,9 +92,26 @@ const post = await c.publish(seed, {
 console.log(post.id);
 ```
 
-## Go でアカウントを指定して読む
+## アカウントを指定して読む
 
-`List(ctx, client.Query{Author: "@ast"})` で最新の公開投稿を取得できます。全ページを読む場合は最初に `ResolveHandle` で名前を一度だけ照合して、取得した ID を使い回せます。
+最新の公開投稿を読むには、TypeScript では `await c.list({author: "@ast"})`、Go では `c.List(ctx, client.Query{Author: "@ast"})` を使います。複数ページを読む場合は、最初に名前を照合して取得した ID を使い回せます。
+
+### TypeScript
+
+```ts
+import { Client } from "@komorebi/client";
+
+const c = new Client("https://komorebi.ast.moe");
+const author = await c.resolveHandle("@ast");
+let before = "";
+do {
+  const page = await c.list({ author, before });
+  for (const post of page.posts) console.log(JSON.stringify([post.name, post.body]));
+  before = page.next;
+} while (before);
+```
+
+### Go
 
 ```go
 ctx := context.Background()
@@ -114,15 +131,17 @@ for {
 }
 ```
 
-- `ResolveHandle` は名前の登録先とルート鍵の署名を確認し、完全一致したアカウントの ID を返します。初回の名前と ID の対応は確認先を信頼します。同じクライアントでは、その後の別 ID への変更を拒否します。
-- `List` と `Get` は、追加端末の投稿ごとに署名と承認履歴を照合します。失効した端末の過去投稿は、投稿 ID と署名者の組み合わせが当時の承認記録に残っている場合に読めます。以前の承認を使った新しい投稿は除外します。
-- 追加端末の承認履歴と最新の公開設定は、ミラーから読む場合も確認先に問い合わせます。履歴の照合に使う時間は、呼び出し側が期限を指定しない場合、アカウントごとに最大1分です。
+### 署名と承認の確認
+
+- `ResolveHandle` / `resolveHandle` は名前の登録先とルート鍵の署名を確認し、完全一致したアカウントの ID を返します。初回の名前と ID の対応は確認先を信頼します。同じクライアントでは、その後の別 ID への変更を拒否します。
+- 一覧取得と個別取得の両方で、追加端末の投稿ごとに署名と承認履歴を照合します。失効した端末の過去投稿は、投稿 ID と署名者の組み合わせが当時の承認記録に残っている場合に読めます。以前の承認を使った新しい投稿は除外します。
+- 追加端末の承認履歴と最新の公開設定は、ミラーから読む場合も確認先に問い合わせます。承認履歴の照合はアカウントごとに最大1分です。Go ではコンテキストで期限を指定できます。
 
 ## 使い方と制約
 
 - 読み取りに秘密鍵は不要です。`List/list` は最大20件です。`next` があれば次回の `before` に、差分同期では `head` を次回の `since` に渡します。両者は併用できません。`since` を指定しても `delta` が false なら先頭から再取得してください。
 - `author` はアカウントのルート公開鍵の SHA-256、`replyTo` は投稿 ID です。`search` はリレーが本文の部分一致で返す候補です。`Get/get` は投稿 ID で1件取得します。返すのは署名された原文で、編集の反映や削除の追跡は行いません。検索に使われた最新本文と異なることがあります。
-- こもれびの公開イベント仕様に従い、投稿 ID と ML-DSA-65 署名を検証します。複数端末への移行後、ルート鍵で署名した投稿は初期の承認記録に含まれる ID だけを返します。Go は追加端末の署名にも対応します。TypeScript はルート署名のみ対応します。投稿自体の検証失敗や未承認の投稿は一覧の `Skipped/skipped` に数え、個別取得ではエラーにします。権限の照合に失敗すると一覧もエラーになり、同期位置を進めません。
+- こもれびの公開イベント仕様に従い、投稿 ID と ML-DSA-65 署名を検証します。複数端末への移行後、ルート鍵で署名した投稿は初期の承認記録に含まれる ID だけを返します。Go と TypeScript は、承認された追加端末からの公開投稿も読み込めます。投稿自体の検証失敗や未承認の投稿は一覧の `Skipped/skipped` に数え、個別取得ではエラーにします。権限の照合に失敗すると一覧もエラーになり、同期位置を進めません。
 - `Publish/publish` は表示名80文字、本文180文字までです。返信は `ReplyTo/replyTo` を指定します。公開設定の版は新規アカウントで 0 です。既存アカウントでは本人が公開を確認した版を使います。投稿前に移行状態と公開設定を照合し、変更済みの設定は本人の署名を検証します。鍵設定中、版の不一致、移行処理中、移行後、照合失敗時には本文を送信しません。確認直後に設定が変わると、リレーは保存を拒否しても本文を受け取る場合があります。自動再送は行いません。通信失敗時には保存済みの可能性があり、再実行すると別の投稿 ID になります。
 - 毎回鍵を生成すると作者が変わります。同じ作者で使う場合は32バイトの秘密シードを安全に保管してください。Go では `key.Bytes()` で取得し、`mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)` で復元できます。シードをログやリレーに送らないでください。ブラウザ版のアカウント作成、ID予約、パスキー、限定公開、DM、画像送信は含みません。
 
