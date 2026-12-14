@@ -1,16 +1,14 @@
-import { Authority, relayURL } from "./authority.js";
+import { Authority, relayURL, type Permission } from "./authority.js";
+import { Handles } from "./handle.js";
+import { b64, digest as hash, fingerprint as id, hex, signed, signingID, utf8 } from "./proof.js";
 import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
 
 const domain = "komorebi/public-post/v2";
-const utf8 = new TextEncoder();
-const hex = (bytes: Uint8Array) => Array.from(bytes, b => b.toString(16).padStart(2, "0")).join("");
-const hash = async (data: Uint8Array<ArrayBuffer>) => hex(new Uint8Array(await crypto.subtle.digest("SHA-256", data)));
-const b64 = (data: Uint8Array) => btoa(String.fromCharCode(...data));
-const id = (x: unknown): x is string => typeof x === "string" && /^[a-f0-9]{64}$/.test(x);
 const text = (x: unknown, max: number, optional = false): x is string =>
   typeof x === "string" && (optional || !!x.trim()) && [...x].length <= max && !/[\ud800-\udfff]/u.test(x);
 
 export interface Query {
+  /** Account ID or exact local @handle. */
   author?: string;
   replyTo?: string;
   search?: string;
@@ -48,7 +46,9 @@ export function generateSeed(): Uint8Array {
   return crypto.getRandomValues(new Uint8Array(32));
 }
 
-async function verify(event: unknown): Promise<Post> {
+// A signature identifies the signing key. Its right to speak for the author
+// must still be verified before exposing this post to callers.
+async function verify(event: unknown) {
   if (!event || typeof event !== "object") throw Error("invalid event");
   const e = event as Record<string, unknown>;
   if (!id(e.id) || typeof e.wire !== "string" || e.wire.length > 12000 ||
@@ -65,31 +65,35 @@ async function verify(event: unknown): Promise<Post> {
       (fields.length > 6 && !id(target) && !(fields.length === 9 && target === null)) ||
       (fields.length === 8 && !id(owner)) || (fields.length === 9 && (owner !== null || !id(media))))
     throw Error("invalid post");
-  const key = Uint8Array.from(atob(e.key), c => c.charCodeAt(0));
-  const sig = Uint8Array.from(atob(e.signature), c => c.charCodeAt(0));
-  if (b64(key) !== e.key || b64(sig) !== e.signature || await hash(key) !== author ||
-      !ml_dsa65.verify(sig, raw, key)) throw Error("unverified post");
-  const post: Post = { id: e.id, author, created, name, body };
-  if (fields.length === 8) return {...post, repostOf: target, repostAuthor: owner};
-  return {...post, replyTo: target ?? undefined, mediaID: media};
+  signed(e.key, e.signature, raw);
+  const writer = await signingID(e.key);
+  const post: Post = {id: e.id, author, created, name, body};
+  if (fields.length === 8) Object.assign(post, {repostOf: target, repostAuthor: owner});
+  else Object.assign(post, {replyTo: target ?? undefined, mediaID: media});
+  return {post, writer, nonce};
 }
 
 export class Client {
   private readonly base: string;
   private readonly trusted: string;
-  private readonly authority = new Authority();
+  private readonly handles = new Handles();
+  private readonly authority: Authority;
   constructor(origin: string, authority = origin) {
     this.base = relayURL(origin) + "/posts";
     this.trusted = relayURL(authority);
+    this.authority = new Authority((path, signal) => this.request(this.trusted + path, undefined, signal));
   }
 
-  private permission(account: string, key: string, publishing?: number) {
-    return this.authority.permission(path => this.request(this.trusted + path),account,key,publishing);
+  /** Resolve an exact account name at the trusted authority, even when reading from a mirror. */
+  async resolveHandle(handle: string): Promise<string> {
+    return this.handles.resolve(path => this.request(this.trusted + path), new URL(this.trusted).origin, handle);
   }
 
-  private async request(url: string, payload?: unknown) {
+  private async request(url: string, payload?: unknown, deadline?: AbortSignal) {
+    const timeout = AbortSignal.timeout(15000);
     const res = await fetch(url, {
-      credentials: "omit", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(15000),
+      credentials: "omit", redirect: "error", cache: "no-store",
+      signal: deadline ? AbortSignal.any([deadline, timeout]) : timeout,
       ...(payload ? {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)} : {})
     });
     if (!res.ok) {
@@ -114,6 +118,7 @@ export class Client {
 
   async list(q: Query = {}): Promise<Page> {
     if (q.before && q.since) throw Error("before and since are exclusive");
+    if (q.author?.startsWith("@")) q = {...q, author: await this.resolveHandle(q.author)};
     const params = new URLSearchParams();
     for (const key of ["author","replyTo","search","before","since"] as const) {
       const v = q[key];
@@ -123,13 +128,18 @@ export class Client {
     if (!Array.isArray(events) || events.length > 20 || typeof next !== "string" ||
         (head !== "empty" && !id(head)) || typeof delta !== "boolean") throw Error("invalid relay page");
     const posts: Post[] = [];
-    const checked = new Map<string, Set<string> | null>();
-    for (const e of events) {
-      const p = await verify(e).catch(() => null);
-      if (!p || (q.author && p.author !== q.author) || (q.replyTo && p.replyTo !== q.replyTo)) continue;
-      if (!checked.has(p.author)) checked.set(p.author,await this.permission(p.author,e.key));
-      const history = checked.get(p.author);
-      if (history === null || history?.has(p.id)) posts.push(p);
+    const checked = new Map<string, Permission>();
+    for (const event of events) {
+      const verified = await verify(event).catch(() => null);
+      if (!verified) continue;
+      const {post, writer, nonce} = verified;
+      if ((q.author && post.author !== q.author) || (q.replyTo && post.replyTo !== q.replyTo)) continue;
+      let allowed = checked.get(post.author);
+      if (!allowed) {
+        allowed = await this.authority.permission(post.author);
+        checked.set(post.author, allowed);
+      }
+      if (await allowed(post.id, writer, nonce)) posts.push(post);
     }
     return {posts, next, head, delta, skipped: events.length - posts.length};
   }
@@ -137,11 +147,11 @@ export class Client {
   async get(postID: string): Promise<Post> {
     if (!id(postID)) throw Error("invalid post ID");
     const event = await this.request(this.base + "/" + postID);
-    const p = await verify(event);
-    if (p.id !== postID) throw Error("post ID mismatch");
-    const history = await this.permission(p.author,event.key);
-    if (history && !history.has(postID)) throw Error("post not authorized");
-    return p;
+    const {post, writer, nonce} = await verify(event);
+    if (post.id !== postID) throw Error("post ID mismatch");
+    const allowed = await this.authority.permission(post.author);
+    if (!await allowed(postID, writer, nonce)) throw Error("post not authorized");
+    return post;
   }
 
   async publish(seed: Uint8Array, draft: Draft): Promise<Post> {
@@ -150,7 +160,7 @@ export class Client {
         !Number.isSafeInteger(visibilityVersion) || visibilityVersion < 0) throw Error("invalid draft or seed");
     const {publicKey, secretKey} = ml_dsa65.keygen(seed);
     const account = await hash(publicKey);
-    await this.permission(account,b64(publicKey),visibilityVersion);
+    await this.authority.permission(account, visibilityVersion);
     const fields = [domain, account, Date.now(), name, body, hex(generateSeed())];
     if (replyTo) fields.push(replyTo);
     const wire = JSON.stringify(fields);
@@ -158,6 +168,8 @@ export class Client {
     const event = {id: await hash(raw), key: b64(publicKey), wire, signature: b64(ml_dsa65.sign(raw, secretKey))};
     const ack = await this.request(this.trusted + "/posts", {...event, visibilityVersion});
     if (ack.id !== event.id) throw Error("relay acknowledgement mismatch");
-    return verify(event);
+    const {post, writer} = await verify(event);
+    if (writer !== account || post.author !== account) throw Error("unexpected signer");
+    return post;
   }
 }

@@ -1,81 +1,5 @@
-import { ml_dsa65 } from "@noble/post-quantum/ml-dsa.js";
-
-const encode = (fields: unknown[]) => new TextEncoder().encode(JSON.stringify(fields));
-const fingerprint = /^[a-f0-9]{64}$/;
-function check(value: unknown): asserts value {
-  if (!value) throw Error("cannot confirm posting permission");
-}
-function decode(value: string, size: number) {
-  check(typeof value === "string" && value.length === size);
-  const bytes = Uint8Array.from(atob(value), c => c.charCodeAt(0));
-  check(btoa(String.fromCharCode(...bytes)) === value);
-  return bytes;
-}
-function signed(key: string, signature: string, data: Uint8Array) {
-  check(ml_dsa65.verify(decode(signature,4412), data, decode(key,2604)));
-}
-async function digest(data: Uint8Array<ArrayBuffer>) {
-  const bytes = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
-  return Array.from(bytes, b => b.toString(16).padStart(2,"0")).join("");
-}
-
-interface Genesis {
-  root: string;
-  voters: string[];
-  writers?: string[];
-  independent?: boolean;
-  locked?: boolean;
-  history?: string[];
-  signature: string;
-  receipts: {key: string; signature: string}[];
-  recovery?: string;
-  binding?: string;
-}
-
-// Retired root keys can only sign the exact posts listed at migration.
-async function verifyGenesis(g: Genesis, account: string, key: string) {
-  const {root, voters, writers, independent=false, locked=false, history, recovery, binding} = g;
-  check(root === key && Array.isArray(voters) && Array.isArray(g.receipts));
-  const n = voters.length;
-  check(n >= 1 && n <= 4 && g.receipts.length === n);
-  check(typeof independent === "boolean" && typeof locked === "boolean");
-  check(independent ? !!writers : n === 4 && !locked);
-  const seen = new Set([key]);
-  const keyID = (k: string) => {
-    check(!seen.has(k));
-    seen.add(k);
-    const raw = decode(k,2604);
-    check(raw.length === 1952);
-    return digest(raw);
-  };
-  const ids = await Promise.all(voters.map(keyID));
-  let fields: unknown[] = ["komorebi/owners/v1",account,ids];
-  if (history !== undefined) {
-    check(Array.isArray(history) && history.length > 0 && history.length <= 1024);
-    check(history.every((id,i) => typeof id === "string" && fingerprint.test(id) && (!i || id > history[i-1])));
-    fields = ["komorebi/owners/v2",account,ids,history];
-  }
-  if (writers !== undefined) {
-    check(Array.isArray(writers) && writers.length === n);
-    fields = [independent ? "komorebi/owners/v4" : "komorebi/owners/v3",account,ids,
-      await Promise.all(writers.map(keyID)),history ?? null];
-    if (independent) fields.push(locked);
-  }
-  if (n === 1) {
-    check(recovery && typeof binding === "string" && /^[A-Za-z0-9+/=]{40,5000}$/.test(binding));
-    await keyID(recovery);
-    fields[0] = "komorebi/passkey/v1";
-    fields.push(recovery,binding);
-  } else check(!recovery && !binding);
-  const raw = encode(fields);
-  signed(root,g.signature,raw);
-  const remaining = new Set(voters);
-  for (const vote of g.receipts) {
-    check(remaining.delete(vote.key));
-    signed(vote.key,vote.signature,raw);
-  }
-  return digest(raw);
-}
+import { advance, initialState, type OwnerState } from "./owners.js";
+import { check, digest, encode, record, signed, signingID, utf8 } from "./proof.js";
 
 export function relayURL(origin: string) {
   const u = new URL(origin);
@@ -85,34 +9,123 @@ export function relayURL(origin: string) {
   return u.origin + "/relay/v1";
 }
 
-export class Authority {
-  private readonly retired = new Map<string,string>();
-  private readonly versions = new Map<string,{version:number; locked:boolean}>();
+type Read = (path: string, signal?: AbortSignal) => Promise<unknown>;
+export type Permission = (post: string, writer: string, nonce: string) => Promise<boolean>;
+interface Pin { genesis: string; height: number; head: string }
+interface Log {
+  state: OwnerState;
+  permits: Map<string, string>;
+  archive: Map<string, string[]>;
+}
 
-  async permission(read: (path:string)=>Promise<any>, account:string, key:string, publishing?:number) {
-    const owners = await read("/owners/" + account + "?height=0");
+async function allows(log: Log, post: string, writer: string, nonce: string) {
+  if (log.permits.has(post)) return log.permits.get(post) === writer;
+  const prefix = nonce.slice(0, 32);
+  const archived = log.archive.get(prefix + await digest(utf8.encode(post + writer)));
+  if (archived) return archived.includes(writer);
+  const s = log.state;
+  return s.independent && !s.locked && (s.archiveHead ?? s.head).startsWith(prefix) &&
+    s.paired.includes(writer) && s.writers.includes(writer);
+}
+
+async function append(log: Log, block: unknown) {
+  const previous = log.state;
+  const {state, permits, writer, archive, checkpoint} = await advance(previous, block);
+  for (const post of permits) {
+    check(!log.permits.has(post));
+    log.permits.set(post, writer);
+  }
+  // Archive membership binds an exact post and signer to the previous policy.
+  const prefix = (previous.archiveHead ?? previous.head).slice(0, 32);
+  const writers = previous.locked ? [] : previous.paired.filter(id => previous.writers.includes(id));
+  for (const proof of archive) {
+    check(!checkpoint || !log.archive.has(prefix + proof));
+    log.archive.set(prefix + proof, writers);
+  }
+  log.state = state;
+}
+
+export class Authority {
+  private readonly pins = new Map<string, Pin>();
+  private readonly versions = new Map<string, {version: number; locked: boolean}>();
+  private lastLog?: Log;
+
+  constructor(private readonly read: Read) {}
+
+  // Keep one log for pagination. Copy it before extending, and recheck the
+  // trusted authority on every page, even when there are no new decisions.
+  private async deviceLog(initial: OwnerState, history: Set<string>): Promise<Log> {
+    const {account} = initial;
+    const pin = this.pins.get(account);
+    check(pin?.genesis === initial.head);
+    const cached = this.lastLog;
+    let log: Log = cached?.state.account === account && cached.state.head === pin.head
+      ? cached
+      : {state: initial, permits: new Map([...history].map(id => [id, account])), archive: new Map()};
+    const signal = AbortSignal.timeout(60_000);
+    for (;;) {
+      signal.throwIfAborted();
+      const {height, head} = log.state;
+      check(height !== pin.height || head === pin.head);
+      const reply = await this.read("/owners/" + account + "?height=" + (height + 1), signal);
+      record(reply);
+      if (reply.record === undefined) {
+        check(Array.isArray(reply.pending) && reply.setup === undefined && height >= pin.height);
+        break;
+      }
+      if (log === cached)
+        log = {state: cached.state, permits: new Map(cached.permits), archive: new Map(cached.archive)};
+      await append(log, reply.record);
+    }
+    const tip = await this.read("/visibility/" + account, signal);
+    record(tip);
+    const s = log.state;
+    check(tip.head === s.head && tip.version === s.version && tip.locked === s.locked);
+    // A parallel reader may have rechecked the same tip. Only a different
+    // verified chain position makes this in-flight result stale.
+    const current = this.pins.get(account);
+    check(current && (current.head === pin.head || current.head === s.head));
+    this.pins.set(account, {genesis: initial.head, height: s.height, head: s.head});
+    this.lastLog = log;
+    return log;
+  }
+
+  // This closure is scoped to one author and one page. It checks each writer
+  // separately and only replays decisions if a non-root signature appears.
+  async permission(account: string, publishing?: number): Promise<Permission> {
+    const owners = await this.read("/owners/" + account + "?height=0");
+    record(owners);
     if (owners.record !== undefined) {
-      const proof = await verifyGenesis(owners.record,account,key);
-      const pinned = this.retired.get(account);
-      check(!pinned || pinned === proof);
-      this.retired.set(account,proof);
+      const {state, history} = await initialState(account, owners.record);
+      const pinned = this.pins.get(account);
+      check(!pinned || pinned.genesis === state.head);
+      if (!pinned) this.pins.set(account, {genesis: state.head, height: 0, head: state.head});
       check(publishing === undefined);
-      return new Set<string>(owners.record.history ?? []);
+      let log: Promise<Log> | undefined;
+      return async (post, writer, nonce) => {
+        if (writer === account) return history.has(post);
+        log ??= this.deviceLog(state, history);
+        return allows(await log, post, writer, nonce);
+      };
     }
     check(Array.isArray(owners.pending) && !owners.pending.length && owners.setup === undefined);
-    const {version,locked,head,record} = await read("/visibility/" + account);
-    check(head === undefined && typeof locked === "boolean" && Number.isSafeInteger(version) && version >= 0);
-    if (version === 0) check(!locked && record === undefined);
+    const visibility = await this.read("/visibility/" + account);
+    record(visibility);
+    const {version, locked, head, record: packet} = visibility;
+    check(head === undefined && typeof locked === "boolean" && typeof version === "number" &&
+      Number.isSafeInteger(version) && version >= 0);
+    if (version === 0) check(!locked && packet === undefined);
     else {
-      const fields = ["komorebi/visibility/v1",account,version,locked];
-      check(record?.key === key && record.wire === JSON.stringify(fields));
-      signed(key,record.signature,encode(fields));
+      const fields = ["komorebi/visibility/v1", account, version, locked];
+      record(packet);
+      check(packet.wire === JSON.stringify(fields) && await signingID(packet.key) === account);
+      signed(packet.key, packet.signature, encode(fields));
     }
-    check(!this.retired.has(account));
+    check(!this.pins.has(account));
     const previous = this.versions.get(account);
     check(!previous || version > previous.version || (version === previous.version && locked === previous.locked));
-    if (version) this.versions.set(account,{version,locked});
+    if (version) this.versions.set(account, {version, locked});
     if (publishing !== undefined && (locked || publishing !== version)) throw Error("cannot confirm current public visibility");
-    return null;
+    return async (_post, writer) => writer === account;
   }
 }
