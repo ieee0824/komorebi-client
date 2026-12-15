@@ -1,4 +1,4 @@
-import { advance, initialState, type OwnerState } from "./owners.js";
+import { advance, initialState, verifiedHistoryPage, type OwnerState } from "./owners.js";
 import { check, digest, encode, record, signed, signingID, utf8 } from "./proof.js";
 
 export function relayURL(origin: string) {
@@ -99,14 +99,26 @@ export class Authority {
     const owners = await this.read("/owners/" + account + "?height=0");
     record(owners);
     if (owners.record !== undefined) {
-      const {state, history} = await initialState(account, owners.record);
+      const {state, history, historyPages} = await initialState(account, owners.record);
       const pinned = this.pins.get(account);
       check(!pinned || pinned.genesis === state.head);
       if (!pinned) this.pins.set(account, {genesis: state.head, height: 0, head: state.head});
       check(publishing === undefined);
       let log: Promise<Log> | undefined;
+      const verified = new Map<number, Set<string>>();
       return async (post, writer, nonce, textOnly) => {
-        if (writer === account) return history.has(post);
+        if (writer === account) {
+          if (!historyPages) return history.has(post);
+          const index = historyPages.findIndex(([end]) => post <= end);
+          if (index < 0) return false;
+          let page = verified.get(index);
+          if (!page) {
+            const ids = await this.read("/owners/" + account + "?height=0&historyPage=" + index);
+            page = await verifiedHistoryPage(historyPages, index, ids);
+            verified.set(index, page);
+          }
+          return page.has(post);
+        }
         log ??= this.deviceLog(state, history);
         return allows(await log, post, writer, nonce, textOnly);
       };

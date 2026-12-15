@@ -1,6 +1,47 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { validPostBody } from "./dist/post-text.js";
 import { Client, generateSeed } from "./dist/index.js";
+
+test("URL boundaries match the Go client", () => {
+  const cases = JSON.parse(readFileSync(new URL("../test/post-text.json", import.meta.url), "utf8"));
+  for (const {text, characters} of cases) {
+    const full = "あ".repeat(180 - characters) + text;
+    assert.equal(validPostBody(full), true, text);
+    assert.equal(validPostBody("あ" + full), false, text);
+  }
+});
+
+test("signed URLs use a separate byte and count budget", async t => {
+  const client=new Client("https://example.invalid");
+  let event;
+  t.mock.method(globalThis,"fetch",async(url,opts)=>{
+    if(url.includes("/owners/"))return Response.json({pending:[]});
+    if(url.includes("/visibility/"))return Response.json({locked:false,version:0});
+    if(opts.body)event=JSON.parse(opts.body);
+    return Response.json(event);
+  });
+  const seed=generateSeed();
+  const link="https://example.test/"+"葉".repeat(675)+"xy";
+  const full="🌱".repeat(175)+(" "+link).repeat(5);
+  const send=body=>client.publish(seed,{name:"A",body,visibilityVersion:0});
+  for(const body of [link,full]){
+    const post=await send(body);
+    assert.equal((await client.get(post.id)).body,body);
+  }
+  const legacy = "https://a.test/ ".repeat(6);
+  const key = ml_dsa65.keygen(seed);
+  const account = await digest(key.publicKey);
+  const wire = JSON.stringify(["komorebi/public-post/v2", account, 1, "A", legacy, account]);
+  event = {id: await digest(Buffer.from(wire)), wire, key: b64(key.publicKey), signature: sign(key, wire)};
+  assert.equal((await client.get(event.id)).body, legacy);
+  const calls=fetch.mock.callCount();
+  for(const body of [full+"。",link+"x",legacy,"https://user@a.test/"+"a".repeat(180)]){
+    await assert.rejects(send(body),/invalid draft/);
+  }
+  assert.equal(fetch.mock.callCount(),calls);
+});
 
 test("signed posts, tampering and invalid input", async t => {
   const c = new Client("https://example.invalid");

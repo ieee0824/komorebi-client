@@ -77,6 +77,10 @@ function relay(t, beforeTip) {
     }
     assert.equal(origin, authority);
     if (pathname === "/relay/v1/owners/" + account) {
+      if (searchParams.has("historyPage")) {
+        assert.equal(searchParams.get("height"), "0");
+        return Response.json(state.pages[Number(searchParams.get("historyPage"))]);
+      }
       const record = state.records[Number(searchParams.get("height"))];
       return Response.json(record ? { record } : { pending: [] });
     }
@@ -88,6 +92,55 @@ function relay(t, beforeTip) {
   t.after(() => assert.deepEqual(writes, []));
   return (current, posts) => { state = current; events = posts; };
 }
+
+test("retired root posts require exact membership in the signed history page", async t => {
+  const [early, omitted, late, outside] = ["a", "b", "c", "d"].map(body => post(root, account, body))
+    .sort((a, b) => a.id < b.id ? -1 : 1);
+  const filler = Array.from({length: 1023}, (_, i) => i.toString(16).padStart(64, "0"));
+  const pages = [[...filler, early.id], [late.id]];
+  const describe = chunks => chunks.map(ids => [ids.at(-1), digest(JSON.stringify(ids))]);
+  const descriptors = describe(pages);
+  const build = historyPages => {
+    const wire = JSON.stringify(["komorebi/passkey/v2", account, [admin.id], [first.id],
+      historyPages, false, recovery.key, binding]);
+    const record = {...genesis, history: undefined, historyPages, signature: root.sign(wire), receipts: [admin.vote(wire)]};
+    return {...start, records: [record], head: digest(wire), pages};
+  };
+  const set = relay(t), c = reader(), state = build(descriptors);
+  const current = post(first, state.head, "after migration");
+  const requests = () => fetch.mock.calls.map(({arguments: [url]}) => new URL(url).searchParams.get("historyPage"))
+    .filter(index => index !== null);
+  set(state, [early, omitted, current, late, outside]);
+  assert.equal((await c.get(current.id)).id, current.id);
+  assert.deepEqual(requests(), []);
+  const result = await c.list({author: account});
+  assert.deepEqual(result.posts.map(p => p.id), [early.id, current.id, late.id]);
+  assert.equal(result.skipped, 2);
+  await assert.rejects(c.get(outside.id));
+  assert.deepEqual(requests(), ["0", "1"]);
+
+  // A modified page still includes the requested ID, but its hash no longer matches.
+  set({...state, pages: [pages[0], [omitted.id, late.id]]}, [late]);
+  await assert.rejects(c.get(late.id));
+  assert.deepEqual(requests(), ["0", "1", "1"]);
+  await assert.rejects(c.list({author: account}));
+
+  for (const invalid of [[descriptors[0]], descriptors.toReversed(), [descriptors[0], descriptors[0]]]) {
+    set(build(invalid), [early]);
+    await assert.rejects(reader().get(early.id));
+  }
+  set({...state, records: [{...state.records[0], history: [early.id]}]}, [early]);
+  await assert.rejects(reader().get(early.id));
+  // Even a correctly signed digest cannot waive page size, order or range checks.
+  for (const [chunks, event] of [
+    [[[early.id], pages[1]], early],
+    [[[...filler.toReversed(), early.id], pages[1]], early],
+    [[pages[0], [early.id, late.id]], late]
+  ]) {
+    set({...build(describe(chunks)), pages: chunks}, [event]);
+    await assert.rejects(reader().get(event.id));
+  }
+});
 
 async function check(c, events, expected) {
   const page = await c.list({ author: account });

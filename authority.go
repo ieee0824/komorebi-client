@@ -26,14 +26,44 @@ type pin struct {
 // A permission belongs to one author on one page. Only a non-root signer
 // needs the decisions after genesis. Do not cache a signer's verdict by author.
 type permission struct {
-	initial ownerproof.State
-	history []string
-	log     *ownerLog
+	initial      ownerproof.State
+	history      []string
+	historyPages [][]string
+	verified     map[int][]string
+	log          *ownerLog
+}
+
+// Signed page boundaries select the only possible page. Only exact membership
+// in the verified contents authorizes a retired root, never the range alone.
+func (p *permission) allowsRoot(ctx context.Context, c *Client, id string) (bool, error) {
+	if p.historyPages == nil {
+		return p.initial.Head == "" || slices.Contains(p.history, id), nil
+	}
+	index := ownerproof.HistoryPageFor(p.historyPages, id)
+	if index < 0 {
+		return false, nil
+	}
+	ids, ok := p.verified[index]
+	if !ok {
+		path := fmt.Sprintf("/owners/%s?height=0&historyPage=%d", p.initial.Account, index)
+		if err := c.authorityRequest(ctx, path, &ids); err != nil {
+			return false, err
+		}
+		if !ownerproof.ValidHistoryPage(p.historyPages, index, ids) {
+			return false, ErrPermission
+		}
+		if p.verified == nil {
+			p.verified = make(map[int][]string)
+		}
+		p.verified[index] = ids
+	}
+	_, found := slices.BinarySearch(ids, id)
+	return found, nil
 }
 
 func (p *permission) allows(ctx context.Context, c *Client, event signedPost) (bool, error) {
 	if event.writer == event.Author {
-		return p.initial.Head == "" || slices.Contains(p.history, event.ID), nil
+		return p.allowsRoot(ctx, c, event.ID)
 	}
 	if p.initial.Head == "" {
 		return false, nil
@@ -80,7 +110,7 @@ func (c *Client) permission(ctx context.Context, account string, publishing *int
 		if publishing != nil {
 			return nil, ErrPermission
 		}
-		return &permission{initial: state, history: g.History}, nil
+		return &permission{initial: state, history: g.History, historyPages: g.HistoryPages}, nil
 	}
 	if owners.Pending == nil || len(owners.Pending) > 0 || owners.Setup != nil {
 		return nil, ErrPermission

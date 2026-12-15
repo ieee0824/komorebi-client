@@ -13,6 +13,7 @@ import (
 
 	qrcode "github.com/skip2/go-qrcode"
 	"github.com/ieee0824/komorebi-client"
+	"github.com/ieee0824/komorebi-client/internal/posttext"
 )
 
 func main() {
@@ -63,9 +64,10 @@ func main() {
 		}
 		fmt.Println(link)
 	case "post":
-		body, err := io.ReadAll(io.LimitReader(os.Stdin, 4097))
+		// Allow a final newline from the terminal in addition to the full body.
+		body, err := io.ReadAll(io.LimitReader(os.Stdin, posttext.MaxBodyBytes+2))
 		check(err)
-		if len(body) > 4096 {
+		if len(body) > posttext.MaxBodyBytes+1 {
 			log.Fatal("input too long")
 		}
 		p, err := c.PublishBot(context.Background(), k, *account, client.Draft{Name: *name, Body: strings.TrimSuffix(string(body), "\n"), ReplyTo: *reply})

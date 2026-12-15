@@ -24,6 +24,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/ieee0824/komorebi-client/internal/ownerproof"
+	"github.com/ieee0824/komorebi-client/internal/posttext"
 )
 
 const domain = "komorebi/public-post/v2"
@@ -79,11 +80,14 @@ func (c *Client) request(ctx context.Context, endpoint string, payload, out any)
 	method := "GET"
 	var body io.Reader
 	if payload != nil {
-		data, err := json.Marshal(payload)
-		if err != nil {
+		// Keep query separators in URLs literal in the outer JSON envelope.
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(payload); err != nil {
 			return err
 		}
-		body = bytes.NewReader(data)
+		body = &buf
 		method = "POST"
 	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
@@ -241,8 +245,11 @@ func encode(fields []any) string {
 		return s
 	})
 }
-func text(s string, max int, optional bool) bool {
-	return utf8.ValidString(s) && utf8.RuneCountInString(s) <= max && (optional || strings.TrimFunc(s, func(r rune) bool { return r == '\ufeff' || r != '\u0085' && unicode.IsSpace(r) }) != "")
+func blank(s string) bool {
+	return strings.TrimFunc(s, func(r rune) bool { return r == '\ufeff' || r != '\u0085' && unicode.IsSpace(r) }) == ""
+}
+func validName(s string) bool {
+	return utf8.ValidString(s) && utf8.RuneCountInString(s) <= 80 && !blank(s)
 }
 func str(v any) string { s, _ := v.(string); return s }
 
@@ -257,7 +264,7 @@ type signedPost struct {
 func (e envelope) verifySignature() (signedPost, error) {
 	var f []any
 	raw := []byte(e.Wire)
-	if len(raw) > 12000 || hash(raw) != e.ID || json.Unmarshal(raw, &f) != nil || len(f) < 6 || len(f) > 9 || encode(f) != e.Wire || f[0] != domain || !digest.MatchString(str(f[5])) {
+	if len(raw) > posttext.MaxWireBytes || hash(raw) != e.ID || json.Unmarshal(raw, &f) != nil || len(f) < 6 || len(f) > 9 || encode(f) != e.Wire || f[0] != domain || !digest.MatchString(str(f[5])) {
 		return signedPost{}, invalid
 	}
 	writer := ownerproof.KeyID(e.Key)
@@ -266,7 +273,8 @@ func (e envelope) verifySignature() (signedPost, error) {
 	}
 	t, _ := f[2].(float64)
 	p := Post{ID: e.ID, Author: str(f[1]), Name: str(f[3]), Body: str(f[4]), Created: int64(t)}
-	if t <= 0 || t != float64(p.Created) || p.Created > time.Now().UnixMilli()+60000 || !text(p.Name, 80, false) || f[4] != p.Body || !text(p.Body, 180, len(f) >= 8) {
+	if t <= 0 || t != float64(p.Created) || p.Created > time.Now().UnixMilli()+60000 || !validName(p.Name) ||
+		f[4] != p.Body || !posttext.ValidStored(p.Body) || (len(f) < 8 && blank(p.Body)) {
 		return signedPost{}, invalid
 	}
 	if len(f) > 6 {
@@ -312,7 +320,8 @@ func (c *Client) PublishBot(ctx context.Context, key *mldsa.PrivateKey, account 
 }
 
 func (c *Client) publish(ctx context.Context, key *mldsa.PrivateKey, delegated string, d Draft) (Post, error) {
-	if key == nil || !text(d.Name, 80, false) || !text(d.Body, 180, false) || d.VisibilityVersion < 0 || d.ReplyTo != "" && !digest.MatchString(d.ReplyTo) {
+	if key == nil || !validName(d.Name) || !posttext.Valid(d.Body) || blank(d.Body) ||
+		d.VisibilityVersion < 0 || d.ReplyTo != "" && !digest.MatchString(d.ReplyTo) {
 		return Post{}, invalid
 	}
 	pub := key.PublicKey().Bytes()
